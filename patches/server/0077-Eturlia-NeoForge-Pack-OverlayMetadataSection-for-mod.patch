@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: milkycloud-dev <uberlion1@gmail.com>
+Date: Fri, 7 Aug 2026 06:28:39 +0000
+Subject: [PATCH] Eturlia: NeoForge Pack/OverlayMetadataSection for mod
+ datapacks
+
+ResourcePackLoader needs OverlayMetadataSection.NEOFORGE_TYPE plus Pack
+hidden/children APIs, and PackRepository must expand child packs when
+discovering/selecting so mod jar datapacks load correctly.
+
+diff --git a/src/main/java/net/minecraft/server/packs/OverlayMetadataSection.java b/src/main/java/net/minecraft/server/packs/OverlayMetadataSection.java
+index edc35301b91c45bf92ea34364648d7bbfa8b49c1..75068411ed82f7b7e3fa32682ded55eaab511c49 100644
+--- a/src/main/java/net/minecraft/server/packs/OverlayMetadataSection.java
++++ b/src/main/java/net/minecraft/server/packs/OverlayMetadataSection.java
+@@ -15,6 +15,8 @@ public record OverlayMetadataSection(List<OverlayMetadataSection.OverlayEntry> o
+                 .apply(instance, OverlayMetadataSection::new)
+     );
+     public static final MetadataSectionType<OverlayMetadataSection> TYPE = MetadataSectionType.fromCodec("overlays", CODEC);
++    // NeoForge: alternate overlays section loaded only on NeoForge (ResourcePackLoader / Pack.readPackMetadata)
++    public static final MetadataSectionType<OverlayMetadataSection> NEOFORGE_TYPE = MetadataSectionType.fromCodec("neoforge:overlays", CODEC);
+ 
+     private static DataResult<String> validateOverlayDir(String directoryName) {
+         return !DIR_VALIDATOR.matcher(directoryName).matches()
+diff --git a/src/main/java/net/minecraft/server/packs/repository/Pack.java b/src/main/java/net/minecraft/server/packs/repository/Pack.java
+index 988f4c3ec8d39c36218ec571c7af52addcacc31d..1a4330f231e7cd02406c6dfe2eaa267f38a9242d 100644
+--- a/src/main/java/net/minecraft/server/packs/repository/Pack.java
++++ b/src/main/java/net/minecraft/server/packs/repository/Pack.java
+@@ -4,6 +4,7 @@ import com.mojang.logging.LogUtils;
+ import java.util.List;
+ import java.util.function.Function;
+ import javax.annotation.Nullable;
++import net.minecraft.ChatFormatting;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.network.chat.Component;
+ import net.minecraft.server.packs.FeatureFlagsMetadataSection;
+@@ -23,6 +24,13 @@ public class Pack {
+     public final Pack.ResourcesSupplier resources;
+     private final Pack.Metadata metadata;
+     private final PackSelectionConfig selectionConfig;
++    // NeoForge: hidden packs + child packs (mod datapack overlays)
++    private final boolean hidden;
++    private final List<Pack> children;
++    private static final PackSource CHILD_SOURCE = PackSource.create(
++        name -> Component.translatable("pack.nameAndSource", name, Component.translatable("pack.neoforge.source.child")).withStyle(ChatFormatting.GRAY),
++        false
++    );
+ 
+     @Nullable
+     public static Pack readMetaAndCreate(PackLocationInfo info, Pack.ResourcesSupplier packFactory, PackType type, PackSelectionConfig position) {
+@@ -32,6 +40,29 @@ public class Pack {
+     }
+ 
+     public Pack(PackLocationInfo info, Pack.ResourcesSupplier packFactory, Pack.Metadata metaData, PackSelectionConfig position) {
++        this(info, packFactory, metaData, position, List.of());
++    }
++
++    private Pack(PackLocationInfo info, Pack.ResourcesSupplier packFactory, Pack.Metadata metaData, PackSelectionConfig position, List<Pack> children) {
++        List<Pack> flattenedChildren = new java.util.ArrayList<>();
++        List<Pack> remainingChildren = children;
++        while (!remainingChildren.isEmpty()) {
++            List<Pack> oldChildren = remainingChildren;
++            remainingChildren = new java.util.ArrayList<>();
++            for (Pack child : oldChildren) {
++                Pack adaptedChild = new Pack(
++                    new PackLocationInfo(child.location.id(), child.location.title(), CHILD_SOURCE, child.location.knownPackInfo()),
++                    child.resources,
++                    new Metadata(child.metadata.description, child.metadata.compatibility, child.metadata.requestedFeatures, child.metadata.overlays, true),
++                    new PackSelectionConfig(false, child.selectionConfig.defaultPosition(), child.selectionConfig.fixedPosition()),
++                    List.of()
++                );
++                flattenedChildren.add(adaptedChild);
++                remainingChildren.addAll(child.getChildren());
++            }
++        }
++        this.children = List.copyOf(flattenedChildren);
++        this.hidden = metaData.isHidden();
+         this.location = info;
+         this.resources = packFactory;
+         this.metadata = metaData;
+@@ -55,7 +86,14 @@ public class Pack {
+                 PackCompatibility packCompatibility = PackCompatibility.forVersion(inclusiveRange, currentPackFormat);
+                 OverlayMetadataSection overlayMetadataSection = packResources.getMetadataSection(OverlayMetadataSection.TYPE);
+                 List<String> list = overlayMetadataSection != null ? overlayMetadataSection.overlaysForVersion(currentPackFormat) : List.of();
+-                var11 = new Pack.Metadata(packMetadataSection.description(), packCompatibility, featureFlagSet, list);
++                // NeoForge: merge neoforge:overlays
++                var neoOverlays = packResources.getMetadataSection(OverlayMetadataSection.NEOFORGE_TYPE);
++                if (neoOverlays != null) {
++                    list = new java.util.ArrayList<>(list);
++                    list.addAll(neoOverlays.overlaysForVersion(currentPackFormat));
++                    list = List.copyOf(list);
++                }
++                var11 = new Pack.Metadata(packMetadataSection.description(), packCompatibility, featureFlagSet, list, packResources.isHidden());
+             }
+ 
+             return var11;
+@@ -132,6 +170,32 @@ public class Pack {
+         return this.location.source();
+     }
+ 
++    public boolean isHidden() {
++        return this.hidden;
++    }
++
++    public List<Pack> getChildren() {
++        return this.children;
++    }
++
++    public java.util.stream.Stream<Pack> streamSelfAndChildren() {
++        return java.util.stream.Stream.concat(java.util.stream.Stream.of(this), this.children.stream());
++    }
++
++    public Pack withChildren(List<Pack> children) {
++        return new Pack(this.location, this.resources, this.metadata, this.selectionConfig, children);
++    }
++
++    public Pack hidden() {
++        return new Pack(
++            new PackLocationInfo(this.location.id(), this.location.title(), this.location.source(), this.location.knownPackInfo()),
++            this.resources,
++            new Metadata(this.metadata.description, this.metadata.compatibility, this.metadata.requestedFeatures, this.metadata.overlays, true),
++            new PackSelectionConfig(this.selectionConfig.required(), this.selectionConfig.defaultPosition(), this.selectionConfig.fixedPosition()),
++            this.children
++        );
++    }
++
+     @Override
+     public boolean equals(Object object) {
+         return this == object || object instanceof Pack pack && this.location.equals(pack.location);
+@@ -142,7 +206,12 @@ public class Pack {
+         return this.location.hashCode();
+     }
+ 
+-    public static record Metadata(Component description, PackCompatibility compatibility, FeatureFlagSet requestedFeatures, List<String> overlays) {
++    public static record Metadata(Component description, PackCompatibility compatibility, FeatureFlagSet requestedFeatures, List<String> overlays, boolean isHidden) {
++        /** @deprecated NeoForge: use 5-arg constructor */
++        @Deprecated
++        public Metadata(Component description, PackCompatibility compatibility, FeatureFlagSet requestedFeatures, List<String> overlays) {
++            this(description, compatibility, requestedFeatures, overlays, false);
++        }
+     }
+ 
+     public static enum Position {
+diff --git a/src/main/java/net/minecraft/server/packs/repository/PackRepository.java b/src/main/java/net/minecraft/server/packs/repository/PackRepository.java
+index 99a3a04de15112e2515c4a1ef9bcb00dc1b6c226..ddf3d1726c2c5dd7db1c6999429388aa90cb8f8f 100644
+--- a/src/main/java/net/minecraft/server/packs/repository/PackRepository.java
++++ b/src/main/java/net/minecraft/server/packs/repository/PackRepository.java
+@@ -13,7 +13,6 @@ import java.util.Set;
+ import java.util.stream.Collectors;
+ import java.util.stream.Stream;
+ import javax.annotation.Nullable;
+-import net.minecraft.Util;
+ import net.minecraft.server.packs.PackResources;
+ import net.minecraft.world.flag.FeatureFlagSet;
+ 
+@@ -40,10 +39,13 @@ public class PackRepository {
+     }
+ 
+     private Map<String, Pack> discoverAvailable() {
+-        Map<String, Pack> map = Maps.newTreeMap();
++        // NeoForge: sort packs within a source by name, between sources according to source order
++        Map<String, Pack> map = Maps.newLinkedHashMap();
+ 
+         for (RepositorySource repositorySource : this.sources) {
+-            repositorySource.loadPacks(profile -> map.put(profile.getId(), profile));
++            Map<String, Pack> sourceMap = Maps.newTreeMap();
++            repositorySource.loadPacks(profile -> profile.streamSelfAndChildren().forEach(p -> sourceMap.put(p.getId(), p)));
++            map.putAll(sourceMap);
+         }
+ 
+         return ImmutableMap.copyOf(map);
+@@ -78,11 +80,15 @@ public class PackRepository {
+     }
+ 
+     private List<Pack> rebuildSelected(Collection<String> enabledNames) {
+-        List<Pack> list = this.getAvailablePacks(enabledNames).collect(Util.toMutableList());
++        // NeoForge: expand selected roots into self+children and drop root entries that are children of another selected pack
++        List<Pack> list = net.neoforged.neoforge.resource.ResourcePackLoader.expandAndRemoveRootChildren(
++            this.getAvailablePacks(enabledNames), this.available.values()
++        );
+ 
+         for (Pack pack : this.available.values()) {
+             if (pack.isRequired() && !list.contains(pack)) {
+-                pack.getDefaultPosition().insert(list, pack, Pack::selectionConfig, false);
++                int i = pack.getDefaultPosition().insert(list, pack, Pack::selectionConfig, false);
++                list.addAll(i + 1, pack.getChildren());
+             }
+         }
+ 
+@@ -94,7 +100,8 @@ public class PackRepository {
+     }
+ 
+     public Collection<String> getAvailableIds() {
+-        return this.available.keySet();
++        // NeoForge: hide child/hidden packs from UI-facing id lists
++        return this.available.values().stream().filter(p -> !p.isHidden()).map(Pack::getId).collect(ImmutableSet.toImmutableSet());
+     }
+ 
+     public Collection<Pack> getAvailablePacks() {
+@@ -102,7 +109,7 @@ public class PackRepository {
+     }
+ 
+     public Collection<String> getSelectedIds() {
+-        return this.selected.stream().map(Pack::getId).collect(ImmutableSet.toImmutableSet());
++        return this.selected.stream().filter(p -> !p.isHidden()).map(Pack::getId).collect(ImmutableSet.toImmutableSet());
+     }
+ 
+     public FeatureFlagSet getRequestedFeatureFlags() {

@@ -1,0 +1,640 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: milkycloud-dev <uberlion1@gmail.com>
+Date: Thu, 6 Aug 2026 11:26:07 +0000
+Subject: [PATCH] NeoForge ModLauncher runtime hooks for Eturlia
+
+AttachmentHolder hierarchy, registry BaseMappedRegistry/IRegistryExtension,
+tag create(RL), DyeColor tags, Language Component JSON, FriendlyByteBuf.writeByte(byte),
+CrashReportCategory.setStackTrace, BuiltInRegistries.getVanillaRegistrationOrder,
+ResourceLocation.compareNamespaced, and soft-continue ServerModLoader.load().
+
+diff --git a/src/main/java/io/papermc/paper/PaperBootstrap.java b/src/main/java/io/papermc/paper/PaperBootstrap.java
+index d543b1b107ab8d3eeb1fc3c1cadf489928d2786e..8b3df5547f33ba0d1fe2badb417849516d5241d7 100644
+--- a/src/main/java/io/papermc/paper/PaperBootstrap.java
++++ b/src/main/java/io/papermc/paper/PaperBootstrap.java
+@@ -18,6 +18,8 @@ public final class PaperBootstrap {
+ 
+         getStartupVersionMessages().forEach(LOGGER::info);
+ 
++        // ServerModLoader runs after Bootstrap.bootStrap() inside net.minecraft.server.Main
++        // (NeoForge registries require a completed Bootstrap).
+         Main.main(options);
+     }
+ 
+diff --git a/src/main/java/io/papermc/paper/SparksFly.java b/src/main/java/io/papermc/paper/SparksFly.java
+index 4b30b05dcd99176715d49133fb99b96383a0ecbc..9825ba84d1592459cd401b7d4f9accba49366248 100644
+--- a/src/main/java/io/papermc/paper/SparksFly.java
++++ b/src/main/java/io/papermc/paper/SparksFly.java
+@@ -109,7 +109,9 @@ public final class SparksFly {
+ 
+     private void enable() {
+         if (!this.enabled) {
+-            if (false) { // Folia - disable in-built spark profiler
++            // Eturlia: keep Paper's bundled spark available (Folia 0018 had forced it off).
++            // Spark jars stay on the fat classpath; respect paper-global.yml spark.enabled.
++            if (GlobalConfiguration.get().spark.enabled) {
+                 this.enabled = true;
+                 this.spark.enable();
+             } else {
+@@ -161,7 +163,8 @@ public final class SparksFly {
+     }
+ 
+     public static boolean isPluginPreferred() {
+-        return true; // Folia - disable in-built spark profiler
++        // Eturlia: restore Paper preference flag (Folia 0018 forced plugin-only / disabled bundled spark).
++        return Boolean.getBoolean(PREFER_SPARK_PLUGIN_PROPERTY);
+     }
+ 
+     private static boolean isPluginEnabled(final Server server) {
+diff --git a/src/main/java/net/minecraft/CrashReportCategory.java b/src/main/java/net/minecraft/CrashReportCategory.java
+index 2176171954609fd88f97f93408e14e018c1d6eaa..d3d9ad0faf9fccc10235fa7059ae0acf938051ef 100644
+--- a/src/main/java/net/minecraft/CrashReportCategory.java
++++ b/src/main/java/net/minecraft/CrashReportCategory.java
+@@ -169,6 +169,11 @@ public class CrashReportCategory {
+         return this.stackTrace;
+     }
+ 
++    // NeoForge CrashReportExtender
++    public void setStackTrace(StackTraceElement[] stackTrace) {
++        this.stackTrace = stackTrace;
++    }
++
+     public static void populateBlockDetails(CrashReportCategory element, LevelHeightAccessor world, BlockPos pos, @Nullable BlockState state) {
+         if (state != null) {
+             element.setDetail("Block", state::toString);
+diff --git a/src/main/java/net/minecraft/core/MappedRegistry.java b/src/main/java/net/minecraft/core/MappedRegistry.java
+index f22d22ebcedcc9c20225677844c86a1ad27c4211..545ee62ebb9ce9bfc28428f98ae116c415f373c1 100644
+--- a/src/main/java/net/minecraft/core/MappedRegistry.java
++++ b/src/main/java/net/minecraft/core/MappedRegistry.java
+@@ -31,7 +31,7 @@ import net.minecraft.tags.TagKey;
+ import net.minecraft.util.RandomSource;
+ import org.slf4j.Logger;
+ 
+-public class MappedRegistry<T> implements WritableRegistry<T> {
++public class MappedRegistry<T> extends net.neoforged.neoforge.registries.BaseMappedRegistry<T> implements WritableRegistry<T> { // NeoForge
+     private static final Logger LOGGER = LogUtils.getLogger();
+     final ResourceKey<? extends Registry<T>> key;
+     private final ObjectList<Holder.Reference<T>> byId = new ObjectArrayList<>(256);
+@@ -441,6 +441,47 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
+     public HolderLookup.RegistryLookup<T> asLookup() {
+         return this.lookup;
+     }
++
++    // NeoForge BaseMappedRegistry
++    /** @deprecated NeoForge: For internal use only. Use the Register events when registering values. */
++    @Deprecated
++    @Override
++    public void unfreeze() {
++        this.frozen = false;
++    }
++
++    @Override
++    protected void registerIdMapping(ResourceKey<T> key, int id) {
++        this.validateWrite(key);
++        if (id > this.getMaxId()) {
++            throw new IllegalStateException(String.format(java.util.Locale.ENGLISH, "Invalid id %d - maximum id range of %d exceeded.", id, this.getMaxId()));
++        }
++        if (0 <= id && id < this.byId.size() && this.byId.get(id) != null) {
++            throw new IllegalStateException("Duplicate id " + id + " for " + key + " and " + this.getKey(this.byId.get(id).value()));
++        }
++        Holder.Reference<T> holder = this.byKey.get(key);
++        while (this.byId.size() < (id + 1)) {
++            this.byId.add(null);
++        }
++        this.byId.set(id, holder);
++        this.toId.put(holder.value(), id);
++    }
++
++    @Override
++    public int getId(ResourceLocation name) {
++        return getId(get(name));
++    }
++
++    @Override
++    public int getId(ResourceKey<T> key) {
++        return getId(get(key));
++    }
++
++    @Override
++    public boolean containsValue(T value) {
++        return this.byValue.containsKey(value);
++    }
++
+     // Paper start
+     // used to clear intrusive holders from GameEvent, Item, Block, EntityType, and Fluid from unused instances of those types
+     public void clearIntrusiveHolder(final T instance) {
+diff --git a/src/main/java/net/minecraft/core/Registry.java b/src/main/java/net/minecraft/core/Registry.java
+index a3f9ecf91e09719ccdffaa80bc47c189c46cc530..9fe833606a5e0dc1360af1aad7e9c82236e25246 100644
+--- a/src/main/java/net/minecraft/core/Registry.java
++++ b/src/main/java/net/minecraft/core/Registry.java
+@@ -22,7 +22,7 @@ import net.minecraft.tags.TagKey;
+ import net.minecraft.util.ExtraCodecs;
+ import net.minecraft.util.RandomSource;
+ 
+-public interface Registry<T> extends Keyable, IdMap<T> {
++public interface Registry<T> extends Keyable, IdMap<T>, net.neoforged.neoforge.registries.IRegistryExtension<T> { // NeoForge
+     ResourceKey<? extends Registry<T>> key();
+ 
+     default Codec<T> byNameCodec() {
+@@ -149,7 +149,7 @@ public interface Registry<T> extends Keyable, IdMap<T> {
+     Optional<HolderSet.Named<T>> getTag(TagKey<T> tag);
+ 
+     default Iterable<Holder<T>> getTagOrEmpty(TagKey<T> tag) {
+-        return DataFixUtils.orElse(this.getTag(tag), List.<T>of());
++        return DataFixUtils.orElse(this.getTag(tag), List.<Holder<T>>of());
+     }
+ 
+     default Optional<Holder<T>> getRandomElementOf(TagKey<T> tag, RandomSource random) {
+diff --git a/src/main/java/net/minecraft/core/registries/BuiltInRegistries.java b/src/main/java/net/minecraft/core/registries/BuiltInRegistries.java
+index 0497318e8f647453f38f3a16a8be6bd9aa19253f..0c211bdefd4e35089287387d65b399dfae832a17 100644
+--- a/src/main/java/net/minecraft/core/registries/BuiltInRegistries.java
++++ b/src/main/java/net/minecraft/core/registries/BuiltInRegistries.java
+@@ -376,6 +376,11 @@ public class BuiltInRegistries {
+         });
+     }
+ 
++    // NeoForge
++    public static java.util.Set<ResourceLocation> getVanillaRegistrationOrder() {
++        return java.util.Collections.unmodifiableSet(LOADERS.keySet());
++    }
++
+     @FunctionalInterface
+     interface RegistryBootstrap<T> {
+         Object run(Registry<T> registry);
+diff --git a/src/main/java/net/minecraft/locale/Language.java b/src/main/java/net/minecraft/locale/Language.java
+index a9bca1d10553f1406f7dbce3f7c40378b6abdc10..a1d809d4f250c8df2786fc623830f8bf4c58481a 100644
+--- a/src/main/java/net/minecraft/locale/Language.java
++++ b/src/main/java/net/minecraft/locale/Language.java
+@@ -65,21 +65,51 @@ public abstract class Language {
+     }
+ 
+     private static void parseTranslations(BiConsumer<String, String> entryConsumer, String path) {
++        // NeoForge: also accept Component translations
++        parseTranslations(entryConsumer, (key, value) -> {}, path);
++    }
++
++    // NeoForge start - Component / rich translations
++    private static void parseTranslations(
++            BiConsumer<String, String> entryConsumer,
++            BiConsumer<String, net.minecraft.network.chat.Component> componentConsumer,
++            String path
++    ) {
+         try (InputStream inputStream = Language.class.getResourceAsStream(path)) {
+-            loadFromJson(inputStream, entryConsumer);
++            loadFromJson(inputStream, entryConsumer, componentConsumer);
+         } catch (JsonParseException | IOException var7) {
+             LOGGER.error("Couldn't read strings from {}", path, var7);
+         }
+     }
++    // NeoForge end
+ 
+     public static void loadFromJson(InputStream inputStream, BiConsumer<String, String> entryConsumer) {
++        // NeoForge: delegate to Component-aware overload
++        loadFromJson(inputStream, entryConsumer, (key, value) -> {});
++    }
++
++    // NeoForge start - Component / rich translations (LanguageHook.loadBuiltinLanguages)
++    public static void loadFromJson(
++            InputStream inputStream,
++            BiConsumer<String, String> entryConsumer,
++            BiConsumer<String, net.minecraft.network.chat.Component> componentConsumer
++    ) {
+         JsonObject jsonObject = GSON.fromJson(new InputStreamReader(inputStream, StandardCharsets.UTF_8), JsonObject.class);
+ 
+         for (Entry<String, JsonElement> entry : jsonObject.entrySet()) {
++            if (entry.getValue().isJsonArray() || entry.getValue().isJsonObject()) {
++                var component = net.minecraft.network.chat.ComponentSerialization.CODEC
++                        .parse(com.mojang.serialization.JsonOps.INSTANCE, entry.getValue())
++                        .getOrThrow(msg -> new JsonParseException("Error parsing translation for " + entry.getKey() + ": " + msg));
++                entryConsumer.accept(entry.getKey(), component.getString());
++                componentConsumer.accept(entry.getKey(), component);
++                continue;
++            }
+             String string = UNSUPPORTED_FORMAT_PATTERN.matcher(GsonHelper.convertToString(entry.getValue(), entry.getKey())).replaceAll("%$1s");
+             entryConsumer.accept(entry.getKey(), string);
+         }
+     }
++    // NeoForge end
+ 
+     public static Language getInstance() {
+         return instance;
+diff --git a/src/main/java/net/minecraft/network/FriendlyByteBuf.java b/src/main/java/net/minecraft/network/FriendlyByteBuf.java
+index 0cd6a50837efce87ca052a0e1e24db2b75761196..77f93d6eddf76e4442112519f8c3e5e93b9530c7 100644
+--- a/src/main/java/net/minecraft/network/FriendlyByteBuf.java
++++ b/src/main/java/net/minecraft/network/FriendlyByteBuf.java
+@@ -1257,6 +1257,13 @@ public class FriendlyByteBuf extends ByteBuf {
+         return this;
+     }
+ 
++    // NeoForge IFriendlyByteBufExtension.writeByte(byte) — production NF minecraft jar
++    // declares this overload; GenericPacketSplitter calls it via invokevirtual.
++    public FriendlyByteBuf writeByte(byte value) {
++        this.source.writeByte(value);
++        return this;
++    }
++
+     public FriendlyByteBuf writeShort(int i) {
+         this.source.writeShort(i);
+         return this;
+diff --git a/src/main/java/net/minecraft/resources/ResourceLocation.java b/src/main/java/net/minecraft/resources/ResourceLocation.java
+index 1967c43ee3a12e63365cc40ee6565307e2fd73cf..4384ed2c99a360bbb988ec86d315d39dacce3865 100644
+--- a/src/main/java/net/minecraft/resources/ResourceLocation.java
++++ b/src/main/java/net/minecraft/resources/ResourceLocation.java
+@@ -171,6 +171,12 @@ public final class ResourceLocation implements Comparable<ResourceLocation> {
+         return i;
+     }
+ 
++    // NeoForge: Normal compare sorts by path first, this compares namespace first.
++    public int compareNamespaced(ResourceLocation o) {
++        int ret = this.namespace.compareTo(o.namespace);
++        return ret != 0 ? ret : this.path.compareTo(o.path);
++    }
++
+     public String toDebugFileName() {
+         return this.toString().replace('/', '_').replace(':', '_');
+     }
+diff --git a/src/main/java/net/minecraft/server/Main.java b/src/main/java/net/minecraft/server/Main.java
+index 581bd217304e0f9e0b2113c335694805dfb4e2a1..bb183cc65ca18937dd56a6dd00bd48385d901219 100644
+--- a/src/main/java/net/minecraft/server/Main.java
++++ b/src/main/java/net/minecraft/server/Main.java
+@@ -123,6 +123,20 @@ public class Main {
+             io.papermc.paper.plugin.PluginInitializerManager.load(optionset); // Paper
+             Bootstrap.bootStrap();
+             Bootstrap.validate();
++            // NeoForge: load mods after registries are bootstrapped (stock NF Main order)
++            try {
++                Class.forName("net.neoforged.neoforge.server.loading.ServerModLoader")
++                        .getMethod("load")
++                        .invoke(null);
++                LOGGER.info("NeoForge ServerModLoader.load() completed");
++            } catch (ClassNotFoundException e) {
++                LOGGER.warn("ServerModLoader not on classpath — NeoForge mods will not initialize");
++            } catch (ReflectiveOperationException e) {
++                Throwable cause = e.getCause() != null ? e.getCause() : e;
++                // WIP: NeoForge API patches (BlockTags.create, CrashReportCategory, …) still incomplete.
++                // Do not abort Folia boot — FML scan already ran under ModLauncher.
++                LOGGER.error("NeoForge ServerModLoader.load() failed (continuing Folia boot; mods may be partially uninitialized)", cause);
++            }
+             Util.startTimerHackThread();
+             Path path1 = Paths.get("server.properties");
+             DedicatedServerSettings dedicatedserversettings = new DedicatedServerSettings(optionset); // CraftBukkit - CLI argument support
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+index 4b35c256ea3e6cf5405b950886ef621b4185dffb..659c6e45ae42199365d05334c6a7c2d0953c8a21 100644
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -1068,7 +1068,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     public void stopServer() {
+         // Folia start - region threading
+-        ServerLifecycleHooks.handleServerStopping(this); // NeoForge - fire ServerStoppingEvent
++        try {
++            ServerLifecycleHooks.handleServerStopping(this); // NeoForge - fire ServerStoppingEvent
++        } catch (Throwable t) {
++            LOGGER.warn("NeoForge handleServerStopping failed (Folia-first / FML incomplete): {}", (Object) t.toString());
++            LOGGER.debug("NeoForge handleServerStopping", t);
++        }
+         // halt scheduler
+         // don't wait, we may be on a scheduler thread
+         io.papermc.paper.threadedregions.TickRegions.getScheduler().halt(false, 0L);
+@@ -1159,7 +1164,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+     public void stopPart2() {
+         // Folia end - region threading
+-        ServerLifecycleHooks.handleServerStopped(this); // NeoForge - fire ServerStoppedEvent
++        try {
++            ServerLifecycleHooks.handleServerStopped(this); // NeoForge - fire ServerStoppedEvent
++        } catch (Throwable t) {
++            LOGGER.warn("NeoForge handleServerStopped failed (Folia-first / FML incomplete): {}", (Object) t.toString());
++            LOGGER.debug("NeoForge handleServerStopped", t);
++        }
+         this.resources.close();
+ 
+         try {
+@@ -1213,7 +1223,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // Paper end
+         this.running = false;
+         this.stopServer(); // Folia - region threading
+-        ServerLifecycleHooks.handleServerStopping(this); // NeoForge - fire ServerStoppingEvent (safeShutdown path)
++        try {
++            ServerLifecycleHooks.handleServerStopping(this); // NeoForge - fire ServerStoppingEvent (safeShutdown path)
++        } catch (Throwable t) {
++            LOGGER.warn("NeoForge handleServerStopping(safeShutdown) failed (Folia-first / FML incomplete): {}", (Object) t.toString());
++            LOGGER.debug("NeoForge handleServerStopping(safeShutdown)", t);
++        }
+         if (waitForShutdown) {
+             try {
+                 this.serverThread.join();
+@@ -1296,14 +1311,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             // Folia start - region threading
+             if (true) {
+                 io.papermc.paper.threadedregions.RegionizedServer.getInstance().init(); // Folia - region threading - only after loading worlds
+-                ServerLifecycleHooks.handleServerAboutToStart(this); // NeoForge - fire ServerAboutToStartEvent
++                // NeoForge lifecycle: AboutToStart → Starting → Done → Started (outside Folia park loop).
++                // Folia-first may lack full FML (NeoForgeConfig unloaded); never abort before Done.
++                try {
++                    ServerLifecycleHooks.handleServerAboutToStart(this); // NeoForge - fire ServerAboutToStartEvent
++                } catch (Throwable t) {
++                    LOGGER.warn("NeoForge handleServerAboutToStart failed (Folia-first / FML incomplete): {}", (Object) t.toString());
++                    LOGGER.debug("NeoForge handleServerAboutToStart", t);
++                }
++                try {
++                    ServerLifecycleHooks.handleServerStarting(this); // NeoForge - fire ServerStartingEvent
++                } catch (Throwable t) {
++                    LOGGER.warn("NeoForge handleServerStarting failed (Folia-first / FML incomplete): {}", (Object) t.toString());
++                    LOGGER.debug("NeoForge handleServerStarting", t);
++                }
+                 String doneTime = String.format(java.util.Locale.ROOT, "%.3fs", (double) (Util.getNanos() - serverStartTime) / 1.0E9D);
+                 LOGGER.info("Done ({})! For help, type \"help\"", doneTime);
++                try {
++                    ServerLifecycleHooks.handleServerStarted(this); // NeoForge - fire ServerStartedEvent
++                } catch (Throwable t) {
++                    LOGGER.warn("NeoForge handleServerStarted failed (Folia-first / FML incomplete): {}", (Object) t.toString());
++                    LOGGER.debug("NeoForge handleServerStarted", t);
++                }
+                 for (;;) {
+-                ServerLifecycleHooks.handleServerStarting(this); // NeoForge - fire ServerStartingEvent
+                     try {
+                         Thread.sleep(Long.MAX_VALUE);
+-                ServerLifecycleHooks.handleServerStarted(this); // NeoForge - fire ServerStartedEvent
+                     } catch (final InterruptedException ex) {}
+                 }
+             }
+@@ -3036,6 +3068,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.resources.resourceManager;
+     }
+ 
++    // NeoForge LanguageHook / lifecycle expect this accessor (Mojang mapping name).
++    public MinecraftServer.ReloadableResources getServerResources() {
++        return this.resources;
++    }
++
+     public boolean isCurrentlySaving() {
+         return this.isSaving;
+     }
+diff --git a/src/main/java/net/minecraft/tags/BlockTags.java b/src/main/java/net/minecraft/tags/BlockTags.java
+index 155556bb4f8b2e867a032050803aaecf771c8ac8..77b45a0c3f7a41bc0f470a3332087baa51bdb4c8 100644
+--- a/src/main/java/net/minecraft/tags/BlockTags.java
++++ b/src/main/java/net/minecraft/tags/BlockTags.java
+@@ -196,4 +196,8 @@ public final class BlockTags {
+     private static TagKey<Block> create(String id) {
+         return TagKey.create(Registries.BLOCK, ResourceLocation.withDefaultNamespace(id));
+     }
++    // NeoForge: public create for mod/convention tags with custom namespaces
++    public static TagKey<Block> create(ResourceLocation name) {
++        return TagKey.create(Registries.BLOCK, name);
++    }
+ }
+diff --git a/src/main/java/net/minecraft/tags/FluidTags.java b/src/main/java/net/minecraft/tags/FluidTags.java
+index cb6506f1b9aeab44368e94f02aa46f2293550f49..271f2d2a107be9bdfbcde74234d2b223f27f49f7 100644
+--- a/src/main/java/net/minecraft/tags/FluidTags.java
++++ b/src/main/java/net/minecraft/tags/FluidTags.java
+@@ -14,4 +14,8 @@ public final class FluidTags {
+     private static TagKey<Fluid> create(String id) {
+         return TagKey.create(Registries.FLUID, ResourceLocation.withDefaultNamespace(id));
+     }
++    // NeoForge: public create for mod/convention tags with custom namespaces
++    public static TagKey<Fluid> create(ResourceLocation name) {
++        return TagKey.create(Registries.FLUID, name);
++    }
+ }
+diff --git a/src/main/java/net/minecraft/tags/ItemTags.java b/src/main/java/net/minecraft/tags/ItemTags.java
+index c0dd56eb5e70d2a121e87f69b5502f333a89ece5..4766de7e003eb0f3f2ae14ea12e1771d85ba3c47 100644
+--- a/src/main/java/net/minecraft/tags/ItemTags.java
++++ b/src/main/java/net/minecraft/tags/ItemTags.java
+@@ -159,4 +159,8 @@ public final class ItemTags {
+     private static TagKey<Item> bind(String id) {
+         return TagKey.create(Registries.ITEM, ResourceLocation.withDefaultNamespace(id));
+     }
++    // NeoForge: public create for mod/convention tags with custom namespaces
++    public static TagKey<Item> create(final ResourceLocation name) {
++        return TagKey.create(Registries.ITEM, name);
++    }
+ }
+diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
+index 2ccc358daae43dcebf03db64526f17fbd9df23f8..9d53444cedacfc0c76344437dfc04e024088657b 100644
+--- a/src/main/java/net/minecraft/world/entity/Entity.java
++++ b/src/main/java/net/minecraft/world/entity/Entity.java
+@@ -167,7 +167,7 @@ import org.bukkit.event.player.PlayerTeleportEvent;
+ import org.bukkit.plugin.PluginManager;
+ // CraftBukkit end
+ 
+-public abstract class Entity implements SyncedDataHolder, Nameable, EntityAccess, CommandSource, ScoreHolder, ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity, ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity { // Paper - rewrite chunk system // Paper - optimise entity tracker
++public abstract class Entity extends net.neoforged.neoforge.attachment.AttachmentHolder implements SyncedDataHolder, Nameable, EntityAccess, CommandSource, ScoreHolder, ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity, ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity { // Paper - rewrite chunk system // Paper - optimise entity tracker // NeoForge - AttachmentHolder
+ 
+     // CraftBukkit start
+     private static final int CURRENT_LEVEL = 2;
+diff --git a/src/main/java/net/minecraft/world/entity/LivingEntity.java b/src/main/java/net/minecraft/world/entity/LivingEntity.java
+index 72b96e8733a0302ecaf38d25eda2660a39c9fe1f..6f1ab20d08e06d9cb4d71513d13ec4006827d9fb 100644
+--- a/src/main/java/net/minecraft/world/entity/LivingEntity.java
++++ b/src/main/java/net/minecraft/world/entity/LivingEntity.java
+@@ -2141,10 +2141,15 @@ public abstract class LivingEntity extends Entity implements Attackable {
+ 
+     @Override
+     public boolean causeFallDamage(float fallDistance, float damageMultiplier, DamageSource damageSource) {
+-        boolean flag = super.causeFallDamage(fallDistance, damageMultiplier, damageSource);
+         // NeoForge start - fire LivingFallEvent
+-        CommonHooks.onLivingFall(this, fallDistance, damageMultiplier, damageSource);
++        float[] fallEvent = CommonHooks.onLivingFall(this, fallDistance, damageMultiplier);
++        if (fallEvent == null) {
++            return false;
++        }
++        fallDistance = fallEvent[0];
++        damageMultiplier = fallEvent[1];
+         // NeoForge end
++        boolean flag = super.causeFallDamage(fallDistance, damageMultiplier, damageSource);
+         int i = this.calculateFallDamage(fallDistance, damageMultiplier);
+ 
+         if (i > 0) {
+diff --git a/src/main/java/net/minecraft/world/entity/item/ItemEntity.java b/src/main/java/net/minecraft/world/entity/item/ItemEntity.java
+index 820674e93c6fb32a84a9213af9f7e8eceb0f3baf..aa4402d29a92912ebd355e12b38f061c12672f40 100644
+--- a/src/main/java/net/minecraft/world/entity/item/ItemEntity.java
++++ b/src/main/java/net/minecraft/world/entity/item/ItemEntity.java
+@@ -469,8 +469,11 @@ public class ItemEntity extends Entity implements TraceableEntity {
+ 
+     @Override
+     public void playerTouch(net.minecraft.world.entity.player.Player player) {
+-        // NeoForge start - fire ItemEntityPickupEvent.Pre (cancelable)
+-        if (EventHooks.fireItemPickupPre(this, player)) return;
++        // NeoForge start - fire ItemEntityPickupEvent.Pre
++        var pickupResult = EventHooks.fireItemPickupPre(this, player).canPickup();
++        if (pickupResult.isFalse()) {
++            return;
++        }
+         // NeoForge end
+         if (!this.level().isClientSide) {
+             ItemStack itemstack = this.getItem();
+diff --git a/src/main/java/net/minecraft/world/item/DyeColor.java b/src/main/java/net/minecraft/world/item/DyeColor.java
+index 0d04a0107bd1a8a2b9aeb4be55025cd554e8fb79..01bcaa0ec801d04b0dfe303730afb2a949e3cf4b 100644
+--- a/src/main/java/net/minecraft/world/item/DyeColor.java
++++ b/src/main/java/net/minecraft/world/item/DyeColor.java
+@@ -8,9 +8,14 @@ import java.util.stream.Collectors;
+ import javax.annotation.Nullable;
+ import net.minecraft.network.codec.ByteBufCodecs;
+ import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.resources.ResourceLocation;
++import net.minecraft.tags.ItemTags;
++import net.minecraft.tags.TagKey;
+ import net.minecraft.util.ByIdMap;
+ import net.minecraft.util.FastColor;
+ import net.minecraft.util.StringRepresentable;
++import net.minecraft.world.item.Item;
++import net.minecraft.world.item.ItemStack;
+ import net.minecraft.world.level.material.MapColor;
+ import org.jetbrains.annotations.Contract;
+ 
+@@ -43,6 +48,9 @@ public enum DyeColor implements StringRepresentable {
+     private final MapColor mapColor;
+     private final int textureDiffuseColor;
+     private final int fireworkColor;
++    // NeoForge: convention tags for dyes / dyed items
++    private final TagKey<Item> dyesTag;
++    private final TagKey<Item> dyedTag;
+     private final int textColor;
+ 
+     private DyeColor(final int id, final String name, final int entityColor, final MapColor mapColor, final int fireworkColor, final int signColor) {
+@@ -50,6 +58,8 @@ public enum DyeColor implements StringRepresentable {
+         this.name = name;
+         this.mapColor = mapColor;
+         this.textColor = signColor;
++        this.dyesTag = ItemTags.create(ResourceLocation.fromNamespaceAndPath("c", "dyes/" + name));
++        this.dyedTag = ItemTags.create(ResourceLocation.fromNamespaceAndPath("c", "dyed/" + name));
+         this.textureDiffuseColor = FastColor.ARGB32.opaque(entityColor);
+         this.fireworkColor = fireworkColor;
+     }
+@@ -103,4 +113,27 @@ public enum DyeColor implements StringRepresentable {
+     public String getSerializedName() {
+         return this.name;
+     }
++
++    // NeoForge
++    public TagKey<Item> getTag() {
++        return this.dyesTag;
++    }
++
++    public TagKey<Item> getDyedTag() {
++        return this.dyedTag;
++    }
++
++    @Nullable
++    public static DyeColor getColor(ItemStack stack) {
++        if (stack.getItem() instanceof DyeItem dyeItem) {
++            return dyeItem.getDyeColor();
++        }
++        for (int x = 0; x < BLACK.getId(); x++) {
++            DyeColor color = byId(x);
++            if (stack.is(color.getTag())) {
++                return color;
++            }
++        }
++        return null;
++    }
+ }
+diff --git a/src/main/java/net/minecraft/world/level/Explosion.java b/src/main/java/net/minecraft/world/level/Explosion.java
+index d2dfbcd5aa578e492b57588e77a95deb6a5e0e32..074b24413c80c3f5f1584e5f4fb35e05990b2014 100644
+--- a/src/main/java/net/minecraft/world/level/Explosion.java
++++ b/src/main/java/net/minecraft/world/level/Explosion.java
+@@ -534,9 +534,8 @@ public class Explosion {
+         final BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+         // Paper end - optimise collisions
+ 
+-        // NeoForge start - fire ExplosionEvent.Detonate
+-        EventHooks.onExplosionDetonate(
+-            this.level, this, list, new java.util.ArrayList<>(this.toBlow));
++        // NeoForge start - fire ExplosionEvent.Detonate (radius diameter = radius * 2)
++        EventHooks.onExplosionDetonate(this.level, this, list, (double) f2);
+         // NeoForge end
+ 
+         while (iterator.hasNext()) {
+diff --git a/src/main/java/net/minecraft/world/level/Level.java b/src/main/java/net/minecraft/world/level/Level.java
+index 3e739362046d624dd46412f7c50a7220d26593cf..6d8f3410f84259ee1f5517af606cb3506a80f29f 100644
+--- a/src/main/java/net/minecraft/world/level/Level.java
++++ b/src/main/java/net/minecraft/world/level/Level.java
+@@ -103,7 +103,7 @@ import org.bukkit.entity.SpawnCategory;
+ import org.bukkit.event.block.BlockPhysicsEvent;
+ // CraftBukkit end
+ 
+-public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel, ca.spottedleaf.moonrise.patches.chunk_system.world.ChunkSystemEntityGetter, ca.spottedleaf.moonrise.patches.collisions.world.CollisionLevel { // Paper - rewrite chunk system // Paper - optimise collisions
++public abstract class Level extends net.neoforged.neoforge.attachment.AttachmentHolder implements LevelAccessor, AutoCloseable, ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel, ca.spottedleaf.moonrise.patches.chunk_system.world.ChunkSystemEntityGetter, ca.spottedleaf.moonrise.patches.collisions.world.CollisionLevel { // Paper - rewrite chunk system // Paper - optimise collisions // NeoForge - AttachmentHolder
+ 
+     public static final Codec<ResourceKey<Level>> RESOURCE_KEY_CODEC = ResourceKey.codec(Registries.DIMENSION);
+     public static final ResourceKey<Level> OVERWORLD = ResourceKey.create(Registries.DIMENSION, ResourceLocation.withDefaultNamespace("overworld"));
+diff --git a/src/main/java/net/minecraft/world/level/biome/Biome.java b/src/main/java/net/minecraft/world/level/biome/Biome.java
+index 5b8b0d139132d5f7b588fd3936eaeb997f15ee82..435bdda38366e57f707366df8e09b3997b6e6600 100644
+--- a/src/main/java/net/minecraft/world/level/biome/Biome.java
++++ b/src/main/java/net/minecraft/world/level/biome/Biome.java
+@@ -34,8 +34,8 @@ import net.minecraft.world.level.material.Fluids;
+ public final class Biome {
+     public static final Codec<Biome> DIRECT_CODEC = RecordCodecBuilder.create(
+         instance -> instance.group(
+-                    Biome.ClimateSettings.CODEC.forGetter(biome -> biome.climateSettings),
+-                    BiomeSpecialEffects.CODEC.fieldOf("effects").forGetter(biome -> biome.specialEffects),
++                    Biome.ClimateSettings.CODEC.forGetter(Biome::getModifiedClimateSettings),
++                    BiomeSpecialEffects.CODEC.fieldOf("effects").forGetter(Biome::getModifiedSpecialEffects),
+                     BiomeGenerationSettings.CODEC.forGetter(biome -> biome.generationSettings),
+                     MobSpawnSettings.CODEC.forGetter(biome -> biome.mobSettings)
+                 )
+@@ -43,8 +43,8 @@ public final class Biome {
+     );
+     public static final Codec<Biome> NETWORK_CODEC = RecordCodecBuilder.create(
+         instance -> instance.group(
+-                    Biome.ClimateSettings.CODEC.forGetter(biome -> biome.climateSettings),
+-                    BiomeSpecialEffects.CODEC.fieldOf("effects").forGetter(biome -> biome.specialEffects)
++                    Biome.ClimateSettings.CODEC.forGetter(Biome::getModifiedClimateSettings),
++                    BiomeSpecialEffects.CODEC.fieldOf("effects").forGetter(Biome::getModifiedSpecialEffects)
+                 )
+                 .apply(instance, (weather, effects) -> new Biome(weather, effects, BiomeGenerationSettings.EMPTY, MobSpawnSettings.EMPTY))
+     );
+@@ -59,7 +59,8 @@ public final class Biome {
+     )
+     public static final PerlinSimplexNoise BIOME_INFO_NOISE = new PerlinSimplexNoise(new WorldgenRandom(new LegacyRandomSource(2345L)), ImmutableList.of(0));
+     private static final int TEMPERATURE_CACHE_SIZE = 1024;
+-    public final Biome.ClimateSettings climateSettings;
++    // NeoForge coremod ReplaceFieldWithGetterAccess requires this field to be private
++    private final Biome.ClimateSettings climateSettings;
+     private final BiomeGenerationSettings generationSettings;
+     private final MobSpawnSettings mobSettings;
+     private final BiomeSpecialEffects specialEffects;
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java
+index b7c1c8e3701fc2d67df34aaf5cebdf78e340f155..df2482fccdb317c263a7096bf3b70972649aee5a 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java
+@@ -37,7 +37,7 @@ import org.spigotmc.CustomTimingsHandler; // Spigot
+ import co.aikar.timings.MinecraftTimings; // Paper
+ import co.aikar.timings.Timing; // Paper
+ 
+-public abstract class BlockEntity {
++public abstract class BlockEntity extends net.neoforged.neoforge.attachment.AttachmentHolder { // NeoForge - AttachmentHolder
+     static final ThreadLocal<Boolean> IGNORE_TILE_UPDATES = ThreadLocal.withInitial(() -> Boolean.FALSE); // Paper - Perf: Optimize Hoppers // Folia - region threading
+ 
+     public Timing tickTimer = MinecraftTimings.getTileEntityTimings(this); // Paper
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java b/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java
+index 457e677dc3c7f80507d8a44957d3f6f3314718cb..47c5257491d8b86d9c53b83e02947157fbadf86f 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java
+@@ -42,10 +42,11 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemp
+ public abstract class Structure {
+     public static final Codec<Structure> DIRECT_CODEC = BuiltInRegistries.STRUCTURE_TYPE.byNameCodec().dispatch(Structure::type, StructureType::codec);
+     public static final Codec<Holder<Structure>> CODEC = RegistryFileCodec.create(Registries.STRUCTURE, DIRECT_CODEC);
+-    protected final Structure.StructureSettings settings;
++    // NeoForge coremod ReplaceFieldWithGetterAccess requires this field to be private
++    private final Structure.StructureSettings settings;
+ 
+     public static <S extends Structure> RecordCodecBuilder<S, Structure.StructureSettings> settingsCodec(Instance<S> instance) {
+-        return Structure.StructureSettings.CODEC.forGetter(feature -> feature.settings);
++        return Structure.StructureSettings.CODEC.forGetter(Structure::getModifiedStructureSettings);
+     }
+ 
+     public static <S extends Structure> MapCodec<S> simpleCodec(Function<Structure.StructureSettings, S> featureCreator) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index e6e83eb3974f0963916b36281b5e2ab647ae7cb8..0a7b7ae7649855d8cbd66eccc5b95d656c74ec16 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -1099,7 +1099,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public double getHumidity(int x, int y, int z) {
+-        return this.world.getNoiseBiome(x >> 2, y >> 2, z >> 2).value().climateSettings.downfall();
++        return this.world.getNoiseBiome(x >> 2, y >> 2, z >> 2).value().getModifiedClimateSettings().downfall();
+     }
+ 
+     @Override

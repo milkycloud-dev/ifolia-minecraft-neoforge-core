@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Current state and open problems
+    url: https://github.com/milkycloud-dev/eturlia-core/blob/main/docs/HANDOFF.md
+    about: What is running, what is solved, and what is open right now — read this first.
+  - name: What the core absorbs, by class of failure
+    url: https://github.com/milkycloud-dev/eturlia-core/blob/main/docs/FIXES.md
+    about: The failure you are looking at is often a case of one already closed here.
+  - name: How any of this is measured
+    url: https://github.com/milkycloud-dev/eturlia-core/blob/main/docs/TESTING.md
+    about: The harness, the marker mechanism, and the traps a test run has to avoid.

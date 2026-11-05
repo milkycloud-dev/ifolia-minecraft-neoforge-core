@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eturlia <eturlia@users.noreply.github.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] NeoForge Structure Settings Getter
+
+Adds getModifiedStructureSettings() method to
+net.minecraft.world.level.levelgen.structure.Structure. This is a simple
+getter wrapper that the NeoForge coremod ReplaceFieldWithGetterAccess targets.
+
+At runtime, NeoForge's real ModifiableStructureInfo replaces this getter.
+For compile time, this returns the backing field directly.
+
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java b/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java
+index 3fbd6e8d23f2e6020532530ef8ad7e64b8047d4b..457e677dc3c7f80507d8a44957d3f6f3314718cb 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/Structure.java
+@@ -60,6 +60,16 @@ public abstract class Structure {
+         return this.settings.biomes;
+     }
+ 
++    // NeoForge start - modifiable structure accessor (compile-time stub)
++    /**
++     * Returns the (possibly modified) structure settings.
++     * NeoForge's coremod replaces direct field access to settings with this method.
++     */
++    public StructureSettings getModifiedStructureSettings() {
++        return this.settings;
++    }
++    // NeoForge end
++
+     public Map<MobCategory, StructureSpawnOverride> spawnOverrides() {
+         return this.settings.spawnOverrides;
+     }

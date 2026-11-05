@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: milkycloud-dev <uberlion1@gmail.com>
+Date: Fri, 7 Aug 2026 06:30:38 +0000
+Subject: [PATCH] Eturlia: PackResources extends IPackResourcesExtension
+
+Compile-time stand-in for NeoForge interface injection so Pack.readPackMetadata
+can call isHidden() like ResourcePackLoader.
+
+diff --git a/src/main/java/net/minecraft/server/packs/PackResources.java b/src/main/java/net/minecraft/server/packs/PackResources.java
+index e3cdb44ff6fd4278d5365bc7a26a6fa0e8699b3b..de9da86f387c968c1dabde3f0bc8091239f7bc55 100644
+--- a/src/main/java/net/minecraft/server/packs/PackResources.java
++++ b/src/main/java/net/minecraft/server/packs/PackResources.java
+@@ -11,7 +11,7 @@ import net.minecraft.server.packs.metadata.MetadataSectionSerializer;
+ import net.minecraft.server.packs.repository.KnownPack;
+ import net.minecraft.server.packs.resources.IoSupplier;
+ 
+-public interface PackResources extends AutoCloseable {
++public interface PackResources extends AutoCloseable, net.neoforged.neoforge.common.extensions.IPackResourcesExtension {
+     String METADATA_EXTENSION = ".mcmeta";
+     String PACK_META = "pack.mcmeta";
+ 
