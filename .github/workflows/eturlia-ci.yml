@@ -66,7 +66,9 @@ jobs:
           git config --global user.name "Eturlia CI"
 
       - name: Apply patches
-        run: ./gradlew applyPatches --stacktrace
+        run: |
+          chmod +x gradlew
+          ./gradlew applyPatches --stacktrace
 
       - name: Install the Eturlia compatibility layer
         run: python3 scripts/apply_compat_layer.py
