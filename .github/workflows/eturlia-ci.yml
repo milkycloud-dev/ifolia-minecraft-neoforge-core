@@ -7,18 +7,14 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Least privilege: this workflow only reads the repository and uploads artifacts.
 permissions:
   contents: read
 
-# A new push to the same branch supersedes the previous (long) build.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Fast feedback: these checks need nothing but a JDK, so a broken parser or a
-  # malformed patch fails in seconds instead of after the ~40 minute patch+jar build.
   selftest:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -31,14 +27,9 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      # Invoked through bash so a missing executable bit cannot fail the job with
-      # "Permission denied" (exit 126) — checkouts from Windows have dropped it before.
       - name: Eturlia core self-test
         run: bash scripts/selftest.sh
 
-      # git am rejects a hunk whose header counts disagree with its body, and also one
-      # that contains no +/- lines at all ("corrupt patch"). Catching that here costs
-      # seconds; catching it in applyPatches costs the whole decompile.
       - name: Validate patch structure
         run: python3 scripts/check-patches.py
 
@@ -59,8 +50,6 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # Decompiling Minecraft takes ~30 minutes and only changes when the upstream
-      # refs do, so key the cache on the properties that pin them.
       - name: Cache paperweight upstreams
         uses: actions/cache@v4
         with:
@@ -71,7 +60,6 @@ jobs:
           restore-keys: |
             paperweight-${{ runner.os }}-
 
-      # paperweight ApplyGitPatches commits into the Folia-Server/API worktrees
       - name: Configure git identity for paperweight
         run: |
           git config --global user.email "eturlia-ci@users.noreply.github.com"
@@ -80,14 +68,9 @@ jobs:
       - name: Apply patches
         run: ./gradlew applyPatches --stacktrace
 
-      # The compatibility layer is generated on top of the patched sources rather than carried
-      # as patches: one idempotent script survives an upstream bump far better than forty hunks
-      # spread over CraftBukkit, Paper and Folia files. See docs/FIXES.md.
       - name: Install the Eturlia compatibility layer
         run: python3 scripts/apply_compat_layer.py
 
-      # The jar is the deliverable: Folia + NeoForge FML nested inside a single
-      # launcher jar. This step is what "the workflow builds the core" means.
       - name: Build Eturlia standalone jar
         run: ./gradlew :folia-server:eturliaStandaloneJar --stacktrace
 
@@ -96,7 +79,6 @@ jobs:
           set -euo pipefail
           JAR=$(ls build/libs/eturlia-*.jar)
           echo "Built: $JAR ($(du -h "$JAR" | cut -f1))"
-          # A jar that is missing any of these boots into a confusing failure much later.
           for entry in \
               "eturlia/launcher/Main.class" \
               "META-INF/eturlia-libraries.index" \
@@ -106,60 +88,21 @@ jobs:
           done
           unzip -p "$JAR" META-INF/MANIFEST.MF | grep -q "Main-Class: eturlia.launcher.Main"
           echo "ok: Main-Class"
-          # The manifest must also be inside the nested eturlia-core library, which is what
-          # actually runs in the server JVM — the launcher jar is not on its classpath.
           unzip -p "$JAR" "META-INF/eturlia-libraries/eturlia-core.jar" > /tmp/eturlia-core.jar
-          unzip -l /tmp/eturlia-core.jar "eturlia-supported.json" > /dev/null             || { echo "MISSING: eturlia-supported.json inside eturlia-core.jar"; exit 1; }
+          unzip -l /tmp/eturlia-core.jar "eturlia-supported.json" > /dev/null || { echo "MISSING: eturlia-supported.json inside eturlia-core.jar"; exit 1; }
           echo "ok: eturlia-supported.json inside eturlia-core.jar"
           sha256sum "$JAR"
-
-      - name: Upload jar
-        uses: actions/upload-artifact@v4
-        with:
-          name: eturlia-jar
-          path: build/libs/eturlia-*.jar
-          if-no-files-found: error
-
-      - name: Upload patch-apply rejects on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: patch-rejects
-          path: |
-            Folia-Server/.git/rebase-apply/
-            Folia-API/.git/rebase-apply/
-          if-no-files-found: ignore
-
-  headless-smoke-empty:
-    needs: apply-and-jar
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Download jar
-        uses: actions/download-artifact@v4
-        with:
-          name: eturlia-jar
-          path: dist
 
       - name: Headless empty smoke
         run: |
           set -euo pipefail
-          JAR=$(ls dist/eturlia-*.jar | head -1)
+          JAR=$(ls build/libs/eturlia-*.jar | head -1)
           mkdir -p smoke && cd smoke
           echo "eula=true" > eula.txt
-          # The launcher spawns the real server as a child JVM. `timeout` signals only the
-          # launcher, whose shutdown hook stops the child; anything still alive afterwards
-          # is killed explicitly so the runner cannot hang on an orphan.
           timeout --signal=TERM --kill-after=30s 300 java -Xmx2G -jar "../$JAR" --nogui || true
           pkill -9 -f 'eturlia-libraries' 2>/dev/null || true
           if [ ! -f logs/latest.log ]; then
-            echo "No logs/latest.log — the server never got far enough to open a log"
+            echo "No logs/latest.log"
             exit 1
           fi
           if grep -E "Done \(|ServerModLoader completed" logs/latest.log; then
@@ -169,14 +112,3 @@ jobs:
             tail -n 120 logs/latest.log
             exit 1
           fi
-
-      - name: Upload smoke logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-logs
-          path: |
-            smoke/logs/
-            smoke/crash-reports/
-            smoke/eturlia-crash-reports/
-          if-no-files-found: ignore
